@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "8e93c9f2-8b56-4cff-bfac-42b2acd333f3",
+  "status": "current",
+  "command": "deliver",
+  "type": "workflow",
+  "input": "/Users/z943bm/Dev/perso/System1Router/.archify/workflow-decision-gates-20261217-152721/candidate.json",
+  "output": "/Users/z943bm/Dev/perso/System1Router/docs/diagrams/decision-gates.html",
+  "specification": {
+    "sha256": "d77443fa4cb9a6f2134efd4705cd5d3d87d777193bd240eb5afea39b1922348e",
+    "bytes": 10096
+  },
+  "artifact": {
+    "sha256": "d953f717e18a3eeb8d47016222d7ad912eef16b25fe6dcb41a92006692ed8b4a",
+    "bytes": 957494
+  }
+}

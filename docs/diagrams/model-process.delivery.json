@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "05bde713-e686-4df4-af54-9436e8213afb",
+  "status": "current",
+  "command": "deliver",
+  "type": "lifecycle",
+  "input": "/Users/z943bm/Dev/perso/System1Router/.archify/lifecycle-model-process-20261217-152721/candidate.json",
+  "output": "/Users/z943bm/Dev/perso/System1Router/docs/diagrams/model-process.html",
+  "specification": {
+    "sha256": "2ec6780b638040e8c247caf3b3c601a80c340d86a0fa15846d1c127c6f671e86",
+    "bytes": 6031
+  },
+  "artifact": {
+    "sha256": "577ddd16ea87b221c5616fc06c424ce5026aa396c89594f353b89fddc2c8186e",
+    "bytes": 940723
+  }
+}

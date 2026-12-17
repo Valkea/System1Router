@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "71852f92-b644-4a97-97c0-06f7de78608c",
+  "status": "current",
+  "command": "deliver",
+  "type": "architecture",
+  "input": "/Users/z943bm/Dev/perso/System1Router/.archify/architecture-system1router-20261217-152721/candidate.json",
+  "output": "/Users/z943bm/Dev/perso/System1Router/docs/diagrams/architecture.html",
+  "specification": {
+    "sha256": "d949ab2254264dd80113dd1466e8c40826929b79a6f065c72d966cfbee2c7519",
+    "bytes": 14635
+  },
+  "artifact": {
+    "sha256": "50dd098bc9b9453042124ea4f00c44bf05ca7651198b857c3bf50ff5a68b165a",
+    "bytes": 981924
+  }
+}

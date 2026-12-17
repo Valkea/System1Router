@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "c09330bb-564d-45dd-b2b8-9498d064be05",
+  "status": "current",
+  "command": "deliver",
+  "type": "dataflow",
+  "input": "/Users/z943bm/Dev/perso/System1Router/.archify/dataflow-model-training-20261217-152721/candidate.json",
+  "output": "/Users/z943bm/Dev/perso/System1Router/docs/diagrams/model-training.html",
+  "specification": {
+    "sha256": "29abf9e061163513f7fba4fefa25cc2282b8c395b7e89f034968049762ffea99",
+    "bytes": 7367
+  },
+  "artifact": {
+    "sha256": "ea225d46f624684af54f80fb90aafb9740d43693db3172845a6cb9be6bb9e275",
+    "bytes": 947165
+  }
+}

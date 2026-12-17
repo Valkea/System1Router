@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "receiptId": "78624d63-9f92-414a-89c3-1aac8fe77038",
+  "status": "current",
+  "command": "deliver",
+  "type": "sequence",
+  "input": "/Users/z943bm/Dev/perso/System1Router/.archify/sequence-prompt-20261217-152721/candidate.json",
+  "output": "/Users/z943bm/Dev/perso/System1Router/docs/diagrams/prompt-sequence.html",
+  "specification": {
+    "sha256": "ecda7eab77331e05fbe07814616a925db94b409ab382659da05998af8287e2fb",
+    "bytes": 9694
+  },
+  "artifact": {
+    "sha256": "ee0347a035b0a8d3d35efb68b9b8c14c85a17d619f4edb199b3ac21ff6acf40c",
+    "bytes": 950247
+  }
+}
