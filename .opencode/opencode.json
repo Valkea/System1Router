@@ -1,7 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugin": [
-    "caveman-opencode-plugin@latest",
-    "./plugins/system1router/server.ts"
+  "plugins": [
+    "caveman-opencode-plugin@latest"
   ]
 }

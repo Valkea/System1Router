@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import type { Plugin } from "@opencode-ai/plugin";
+import type { Context as OpenCodeV2Context } from "@opencode/plugin/promise/plugin";
 import { consentDirectory, consentTimeoutMs, recordUsage, rememberedChoice, routerEnabled, verboseEnabled, writeJsonAtomic, type ConsentRequest } from "./shared";
 
 type RouterResult = {
@@ -638,4 +639,472 @@ export const System1RouterServer: Plugin = async ({ client, directory }) => {
   };
 };
 
-export default { id: "system1router", server: System1RouterServer };
+type OpenCodeV2ModelRef = { providerID: string; id: string; variant?: string };
+type OpenCodeV2Decision = { current: OpenCodeV2ModelRef; routed?: OpenCodeV2ModelRef };
+
+function v2ModelRef(value: unknown): OpenCodeV2ModelRef | undefined {
+  const model = asRecord(value);
+  if (typeof model?.providerID !== "string" || typeof model.id !== "string") return undefined;
+  return {
+    providerID: model.providerID,
+    id: model.id,
+    ...(typeof model.variant === "string" ? { variant: model.variant } : {}),
+  };
+}
+
+function sameV2Model(left: OpenCodeV2ModelRef, right: OpenCodeV2ModelRef): boolean {
+  return left.providerID === right.providerID && left.id === right.id && left.variant === right.variant;
+}
+
+function v2ModelLabel(model: OpenCodeV2ModelRef): string {
+  return `${model.providerID}/${model.id}${model.variant ? ` (${model.variant})` : ""}`;
+}
+
+function catalogFromV2Models(data: unknown): CatalogModel[] {
+  if (!Array.isArray(data)) return [];
+  return data.flatMap((rawModel) => {
+    const model = asRecord(rawModel);
+    if (typeof model?.providerID !== "string" || typeof model.id !== "string" || model.enabled === false) return [];
+    const variants = (Array.isArray(model.variants) ? model.variants : [])
+      .map((item) => asRecord(item)?.id)
+      .filter((name): name is string => typeof name === "string");
+    const rawCost = Array.isArray(model.cost) ? asRecord(model.cost[0]) : asRecord(model.cost);
+    const cache = asRecord(rawCost?.cache);
+    const price = (value: unknown) => typeof value === "number" && Number.isFinite(value) ? value : 0;
+    return [{
+      provider: model.providerID,
+      model: model.id,
+      variants,
+      ...(rawCost ? { cost: { input: price(rawCost.input), output: price(rawCost.output), cacheRead: price(cache?.read) } } : {}),
+    }];
+  });
+}
+
+async function openCodeV2SessionMessages(client: OpenCodeV2Context, sessionID: string): Promise<unknown[]> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const messages = await Promise.race([
+      client.session.context({ sessionID }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("session context timeout")), 1_000); }),
+    ]);
+    return Array.isArray(messages) ? messages : [];
+  } catch {
+    return [];
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function openCodeV2SessionInfo(client: OpenCodeV2Context, sessionID: string): Promise<RecordValue | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const session = await Promise.race([
+      client.session.get({ sessionID }),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("session info timeout")), 1_000); }),
+    ]);
+    return asRecord(session);
+  } catch {
+    return undefined;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+function latestOpenCodeV2User(messages: unknown[]): RecordValue | undefined {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = asRecord(messages[index]);
+    if (message?.type === "user") return message;
+  }
+  return undefined;
+}
+
+function addOpenCodeV2File(
+  value: unknown,
+  directory: string,
+  files: string[],
+  attachments: RecordValue[],
+): string | undefined {
+  const file = asRecord(value);
+  const source = asRecord(file?.source);
+  const filename = typeof file?.name === "string" ? file.name : typeof source?.uri === "string" ? source.uri : undefined;
+  if (!filename) return undefined;
+  const name = displayFilePath(filename, directory);
+  if (!name) return undefined;
+  files.push(name);
+  const mime = typeof file?.mime === "string" ? file.mime : undefined;
+  attachments.push({ filename: name, ...(mime ? { mime } : {}) });
+  const description = typeof file?.description === "string" ? clipText(file.description, 240) : undefined;
+  return `[File: ${name}${mime ? ` (${mime})` : ""}]${description ? `\n${description}` : ""}`;
+}
+
+function openCodeV2ContentText(value: unknown): string {
+  if (!Array.isArray(value)) return typeof value === "string" ? value : "";
+  return value.flatMap((item) => {
+    const part = asRecord(item);
+    return part?.type === "text" && typeof part.text === "string" ? [part.text] : [];
+  }).join("\n");
+}
+
+function projectOpenCodeV2Context(
+  history: unknown[],
+  currentMessageID: string,
+  currentFiles: unknown[],
+  directory: string,
+): RouterContext {
+  const blocks: string[] = [];
+  const files: string[] = [];
+  const tools: string[] = [];
+  const attachments: RecordValue[] = [];
+  const toolCalls: RecordValue[] = [];
+  const currentFileLabels: string[] = [];
+  let contextTokens: number | undefined;
+
+  for (const rawFile of currentFiles) {
+    const label = addOpenCodeV2File(rawFile, directory, files, attachments);
+    if (label) currentFileLabels.push(label);
+  }
+
+  for (const rawMessage of history.slice(-100)) {
+    const message = asRecord(rawMessage);
+    if (!message) continue;
+    if (message.id === currentMessageID) continue;
+    if (asRecord(message.metadata)?.system1router) continue;
+
+    const type = typeof message.type === "string" ? message.type : "";
+    const role = type === "user" ? "User" : type === "assistant" ? "Assistant" : type === "synthetic" ? "Update" : undefined;
+    if (role) {
+      const messageParts: string[] = [];
+      if (typeof message.text === "string" && message.text) {
+        messageParts.push(clipText(message.text.replaceAll(directory, "."), 900));
+      }
+      if (type === "user") {
+        for (const rawFile of Array.isArray(message.files) ? message.files : []) {
+          const label = addOpenCodeV2File(rawFile, directory, files, attachments);
+          if (label) messageParts.push(label);
+        }
+      }
+      if (type === "assistant") {
+        const tokens = asRecord(message.tokens);
+        if (tokens) {
+          const cache = asRecord(tokens.cache) ?? {};
+          const total = [tokens.input, cache.read, cache.write].reduce<number>(
+            (sum, value) => sum + (typeof value === "number" ? value : 0),
+            0,
+          );
+          if (total > 0) contextTokens = total;
+        }
+        for (const rawPart of Array.isArray(message.content) ? message.content : []) {
+          const part = asRecord(rawPart);
+          if (!part) continue;
+          if (part.type === "text" && typeof part.text === "string" && part.text) {
+            messageParts.push(clipText(part.text.replaceAll(directory, "."), 900));
+            continue;
+          }
+          if (part.type === "reasoning" && typeof part.text === "string" && part.text) {
+            messageParts.push(`Reasoning:\n${clipText(part.text.replaceAll(directory, "."), 500)}`);
+            continue;
+          }
+          if (part.type !== "tool") continue;
+
+          const tool = typeof part.name === "string" ? part.name : "tool";
+          const state = asRecord(part.state) ?? {};
+          const status = typeof state.status === "string" ? state.status : "unknown";
+          const input = state.input;
+          const inputSummary = clipText(JSON.stringify(safeToolInput(input, directory)) ?? "{}", 180);
+          const stateMetadata = asRecord(state.metadata) ?? {};
+          tools.push(tool);
+          collectFilePaths(input, directory, files);
+          collectFilePaths(stateMetadata.loaded, directory, files, "loaded");
+          toolCalls.push({ tool, status, input: inputSummary });
+
+          let output = "";
+          if (status === "completed") output = openCodeV2ContentText(state.content);
+          else if (status === "error") output = typeof asRecord(state.error)?.message === "string" ? asRecord(state.error)!.message as string : "[Tool failed]";
+          else output = `[Tool ${status}]`;
+          const detail = clipText(output.replaceAll(directory, "."), 700);
+          messageParts.push(`Tool ${tool} (${status})\nInput: ${inputSummary}${detail ? `\nOutput:\n${detail}` : ""}`);
+        }
+      }
+      if (messageParts.length) blocks.push(`${role}:\n${messageParts.join("\n")}`);
+      continue;
+    }
+
+    if (type === "shell") {
+      const command = typeof message.command === "string" ? message.command : "shell";
+      const status = typeof message.status === "string" ? message.status : "unknown";
+      const shellOutput = asRecord(message.output)?.output;
+      tools.push("shell");
+      messagePartsForShell(blocks, command, status, typeof shellOutput === "string" ? shellOutput : "", directory);
+    } else if (type === "skill" && typeof message.name === "string") {
+      blocks.push(`Assistant:\nSkill activated: ${clipText(message.name, 80)}`);
+    }
+  }
+
+  if (currentFileLabels.length) blocks.push(`Current attachments:\n${currentFileLabels.join("\n")}`);
+  const summary = keepRecentText(blocks.join("\n\n"), 3_000);
+  const uniqueAttachments = Array.from(new Map(attachments.map((item) => [`${item.filename}:${item.mime ?? ""}`, item])).values()).slice(-16);
+  return {
+    ...(summary ? { conversationSummary: summary } : {}),
+    ...(contextTokens ? { contextTokens } : {}),
+    files: recentUnique(files, 8).map((file) => clipText(file, 64)),
+    tools: recentUnique(tools, 10).map((tool) => clipText(tool, 32)),
+    attachments: uniqueAttachments,
+    toolCalls: toolCalls.slice(-5),
+  };
+}
+
+function messagePartsForShell(blocks: string[], command: string, status: string, output: string, directory: string): void {
+  const detail = clipText(output.replaceAll(directory, "."), 700);
+  blocks.push(`Assistant:\nShell (${status}): ${clipText(command, 180)}${detail ? `\nOutput:\n${detail}` : ""}`);
+}
+
+async function setupOpenCodeV2(context: OpenCodeV2Context): Promise<void> {
+  const seen = new Map<string, OpenCodeV2Decision>();
+  const notified = new Set<string>();
+  let catalogCache: { at: number; directory: string; models: CatalogModel[] } | undefined;
+  const binary = process.env.SYSTEM1ROUTER_BIN ?? "system1router";
+
+  // Keep the V1 behavior for users with the local classifier selected. This is a no-op for Jev/Laya.
+  spawn(binary, ["model", "start"], { stdio: "ignore" }).on("error", () => {});
+
+  const remember = (key: string, value: OpenCodeV2Decision) => {
+    seen.set(key, value);
+    if (seen.size > 2048) {
+      const oldest = seen.keys().next();
+      if (!oldest.done) seen.delete(oldest.value);
+    }
+  };
+
+  const notify = async (key: string, message: string, variant: "info" | "success" | "warning" | "error" = "info") => {
+    if (notified.has(key)) return;
+    notified.add(key);
+    if (notified.size > 2048) {
+      const oldest = notified.values().next();
+      if (!oldest.done) notified.delete(oldest.value);
+    }
+    try {
+      if (!(await tuiIsAlive(consentDirectory()))) {
+        process.stderr.write(`[system1router] ${message}\n`);
+        return;
+      }
+      const id = randomUUID();
+      await writeJsonAtomic(path.join(consentDirectory(), `${id}.notice.json`), {
+        id, createdAt: Date.now(), title: "System1Router", message, variant, duration: 5000,
+      });
+    } catch {
+      process.stderr.write(`[system1router] ${message}\n`);
+    }
+  };
+
+  const loadCatalog = async (directory: string): Promise<CatalogModel[]> => {
+    if (catalogCache && catalogCache.directory === directory && Date.now() - catalogCache.at < CATALOG_TTL_MS) {
+      return catalogCache.models;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const response = await Promise.race([
+        context.model.list({ location: { directory } }),
+        new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("catalog timeout")), 1500); }),
+      ]);
+      const models = catalogFromV2Models(response.data);
+      if (models.length) catalogCache = { at: Date.now(), directory, models };
+      return models.length ? models : catalogCache?.directory === directory ? catalogCache.models : [];
+    } catch {
+      return catalogCache?.directory === directory ? catalogCache.models : [];
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  };
+
+  await context.session.hook("experimental.model.resolve", async (event) => {
+    if (event.kind !== "primary") return;
+    const current = v2ModelRef(event.model);
+    if (!current) return;
+
+    let decisionKey: string | undefined;
+    try {
+      const [history, session] = await Promise.all([
+        openCodeV2SessionMessages(context, event.sessionID),
+        openCodeV2SessionInfo(context, event.sessionID),
+      ]);
+      const userMessage = latestOpenCodeV2User(history);
+      if (!userMessage || typeof userMessage.id !== "string") return;
+      decisionKey = `${event.sessionID}:${userMessage.id}`;
+
+      const cached = seen.get(decisionKey);
+      const enabled = await routerEnabled();
+      if (!enabled) {
+        if (cached && sameV2Model(cached.current, current) && !cached.routed) return;
+        remember(decisionKey, { current });
+        await notify("disabled", "Routing is off. Configure the provider and rules, then enable it with /s1router_config.");
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), policyOutcome: "disabled" }).catch(() => {});
+        return;
+      }
+
+      if (cached && sameV2Model(cached.current, current)) {
+        if (cached.routed) event.model = cached.routed as typeof event.model;
+        return;
+      }
+
+      void notify(`${decisionKey}:routing`, "Routing this request…");
+      const location = asRecord(session?.location);
+      const directory = typeof location?.directory === "string" ? location.directory : context.location.directory;
+      const [catalog, verbose] = await Promise.all([loadCatalog(directory), verboseEnabled()]);
+      const query = typeof userMessage.text === "string" ? userMessage.text : "";
+      const projected = projectOpenCodeV2Context(
+        history,
+        userMessage.id,
+        Array.isArray(userMessage.files) ? userMessage.files : [],
+        directory,
+      );
+      const result = await invoke(binary, {
+        protocolVersion: "1",
+        host: "opencode",
+        event: "chat.message",
+        sessionId: event.sessionID,
+        turnId: userMessage.id,
+        cwd: directory,
+        request: { query, attachments: projected.attachments, tools: projected.toolCalls },
+        currentModel: {
+          provider: current.providerID,
+          model: current.id,
+          variant: current.variant,
+          scope: event.sessionID,
+        },
+        context: {
+          conversationSummary: projected.conversationSummary,
+          files: projected.files,
+          tools: projected.tools,
+          ...(projected.contextTokens ? { contextTokens: projected.contextTokens } : {}),
+        },
+        catalog: { models: catalog },
+        capabilities: {
+          level: "full-override",
+          modelMutation: true,
+          interactiveConsent: true,
+          gateway: false,
+          protocolVersion: "1",
+        },
+        metadata: { plugin: "opencode", sdk: "@opencode/plugin@2.6.1", hook: "experimental.model.resolve" },
+      }, verbose);
+
+      if (result.diagnostic?.code === "disabled") {
+        await notify("disabled", "Installed, but routing is disabled. Configure a provider and set routing.enabled=true in your System1Router config.");
+      } else if (["provider-unavailable", "provider-timeout", "provider-error", "malformed-response"].includes(result.diagnostic?.code ?? "")) {
+        await notify(
+          result.diagnostic?.code ?? "provider-error",
+          "The routing provider could not classify this request. It will continue on the current model; run system1router doctor for diagnostics.",
+          "warning",
+        );
+      } else if (result.diagnostic?.code === "startup_failure") {
+        await notify("startup_failure", "System1Router could not start. Check that the executable is on PATH or set SYSTEM1ROUTER_BIN.", "error");
+      } else if (result.diagnostic?.code === "malformed_response") {
+        await notify("malformed_response", "System1Router returned no decision. Check the config with system1router doctor; the current model will be used.", "warning");
+      }
+
+      const recommendation = result.recommendation;
+      if (!recommendation?.provider || !recommendation.model) {
+        remember(decisionKey, { current });
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), policyOutcome: result.diagnostic?.code }).catch(() => {});
+        return;
+      }
+
+      const suggested = `${recommendation.provider}/${recommendation.model}`;
+      const suggestedLabel = `${suggested}${recommendation.variant ? ` (${recommendation.variant})` : ""}`;
+      if (recommendation.provider !== current.providerID) {
+        remember(decisionKey, { current });
+        await notify(
+          `${decisionKey}:provider-unsupported`,
+          `OpenCode 2 only permits per-request routing within the selected provider. Keeping ${v2ModelLabel(current)} instead of ${suggestedLabel}.`,
+          "warning",
+        );
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested, policyOutcome: "provider-switch-unsupported" }).catch(() => {});
+        return;
+      }
+
+      const target = catalog.find((item) => item.provider === recommendation.provider && item.model === recommendation.model);
+      if (!target || (recommendation.variant && !target.variants.includes(recommendation.variant))) {
+        remember(decisionKey, { current });
+        await notify(
+          `${decisionKey}:model-unavailable`,
+          `The suggested model ${suggestedLabel} is not available in this OpenCode location. Keeping ${v2ModelLabel(current)}.`,
+          "warning",
+        );
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested, policyOutcome: "model-unavailable" }).catch(() => {});
+        return;
+      }
+
+      if (current.providerID === recommendation.provider && current.id === recommendation.model && (!recommendation.variant || current.variant === recommendation.variant)) {
+        remember(decisionKey, { current });
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), policyOutcome: "same-model" }).catch(() => {});
+        return;
+      }
+      if (result.consent === "keep_current_model") {
+        remember(decisionKey, { current });
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested, accepted: false }).catch(() => {});
+        return;
+      }
+
+      const currentChoice = { provider: current.providerID, model: current.id, variant: current.variant };
+      const suggestedChoice = {
+        provider: recommendation.provider,
+        model: recommendation.model,
+        variant: recommendation.variant,
+        routingClass: recommendation.routingClass,
+        reason: recommendation.reason,
+      };
+      const remembered = result.consent === "use_suggested_model" ? undefined : await rememberedChoice(currentChoice, suggestedChoice);
+      const accepted = result.consent === "use_suggested_model"
+        ? true
+        : remembered ?? await requestConsent(consentDirectory(), currentChoice, suggestedChoice);
+      if (accepted === undefined) {
+        remember(decisionKey, { current });
+        await notify(
+          `${decisionKey}:consent-ui-unavailable`,
+          "No active OpenCode confirmation dialog is available. Keeping the current model; start the project TUI and retry.",
+          "warning",
+        );
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested, policyOutcome: "consent-unavailable" }).catch(() => {});
+        return;
+      }
+      if (!accepted) {
+        remember(decisionKey, { current });
+        if (remembered === false) {
+          await notify(`${decisionKey}:remembered-decline`, `Keeping ${v2ModelLabel(current)} for this model pair.`, "info");
+        }
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested, accepted: false, ...(remembered === false ? { remembered: true } : {}) }).catch(() => {});
+        return;
+      }
+      if (!(await routerEnabled())) {
+        remember(decisionKey, { current });
+        await recordUsage({ host: "opencode", model: v2ModelLabel(current), suggestedModel: suggested }).catch(() => {});
+        return;
+      }
+
+      const routed: OpenCodeV2ModelRef = {
+        providerID: recommendation.provider,
+        id: recommendation.model,
+        ...(recommendation.variant ? { variant: recommendation.variant } : {}),
+      };
+      event.model = routed as typeof event.model;
+      remember(decisionKey, { current, routed });
+      await recordUsage({ host: "opencode", model: v2ModelLabel(routed), suggestedModel: suggested, accepted: true, ...(remembered ? { remembered: true } : {}) }).catch(() => {});
+      await notify(
+        `${decisionKey}:accepted`,
+        `Using ${suggestedLabel} for this request.`,
+        "success",
+      );
+    } catch (error) {
+      if (decisionKey) remember(decisionKey, { current });
+      await recordUsage({ host: "opencode", model: v2ModelLabel(current), policyOutcome: "plugin-error" }).catch(() => {});
+      await notify(
+        decisionKey ? `${decisionKey}:plugin-error` : `${event.sessionID}:plugin-error`,
+        `System1Router could not inspect this request; keeping ${v2ModelLabel(current)}. The prompt will continue unchanged.`,
+        "warning",
+      );
+      process.stderr.write(`[system1router] OpenCode V2 request routing failed: ${String(error)}\n`);
+    }
+  });
+}
+
+export default { id: "system1router", server: System1RouterServer, setup: setupOpenCodeV2 };

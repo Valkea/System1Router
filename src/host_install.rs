@@ -438,10 +438,13 @@ mod tests {
         let server = fs::read_to_string(root.join(OPENCODE_SERVER_FILE)).unwrap();
         assert!(server.starts_with(OPENCODE_MARKER));
         assert!(server.contains("../system1router-shared"));
+        assert!(server.contains("experimental.model.resolve"));
+        assert!(server.contains("setup: setupOpenCodeV2"));
         let shared = fs::read_to_string(root.join(OPENCODE_SHARED_FILE)).unwrap();
         assert!(shared.starts_with(OPENCODE_MARKER));
         let tui = fs::read_to_string(root.join(OPENCODE_TUI_FILE)).unwrap();
         assert!(tui.contains("./system1router-shared"));
+        assert!(tui.contains("setup: setupOpenCodeV2Tui"));
         assert_eq!(fs::read_to_string(&tui_json).unwrap(), original);
         let managed_tui = fs::read_to_string(root.join("tui.jsonc")).unwrap();
         assert!(managed_tui.starts_with(OPENCODE_MARKER));
